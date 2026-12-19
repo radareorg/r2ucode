@@ -62,7 +62,7 @@ assert step(0x286F20173C009800, "aer reg15=1", "aer reg14") == [0x98]
 assert step(0x382F81908CE00000, "aer reg3=255;aer reg7=1", "aer reg1;aer uzf;aer ucf") == [0, 1, 1]
 print("Zen instruction, operand and ESIL checks passed")
 
-samples = Path("../amd-ucode-collection/patches")
+samples = Path(__file__).resolve().parents[2] / "amd-ucode-collection" / "patches"
 for path in samples.glob("family17*rev08101004*.bin"):
     lines = run(path, "iHj;ucodej 1;b 2304;aoj 320").splitlines()
     header, groups, ops = (json.loads(line) for line in lines if line)

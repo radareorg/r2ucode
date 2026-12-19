@@ -1,35 +1,15 @@
-R2 ?= r2
-PKG_CONFIG ?= pkg-config
-EXT := $(shell $(R2) -H R2_LIBEXT)
-PLUGINDIR ?= $(shell $(R2) -H R2_USER_PLUGINS)
-PLUGIN = core_amducode.$(EXT)
-SRC = core_amducode.c bin_amducode.c arch_amducode.c asm_amducode.c
-FILE ?= $(firstword $(wildcard ../amd-ucode-collection/patches/family17*rev08101004*.bin))
-LOCAL_R2 = $(R2) -NN -I ./$(PLUGIN)
-CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
+CPUS := $(patsubst %/Makefile,%,$(wildcard */Makefile))
+CPU ?= $(firstword $(CPUS))
+TARGETS := all check run r2 disasm install uninstall user-install user-uninstall user-unintall clean
 
-all: $(PLUGIN)
+ifeq ($(filter $(CPUS),$(CPU)),)
+$(error Unknown CPU '$(CPU)'. Available backends: $(CPUS))
+endif
 
-$(PLUGIN): $(SRC) amducode.h esil_amducode.inc.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden -fPIC -shared $(LDFLAGS) -o $@ $(SRC) $(shell $(PKG_CONFIG) --cflags --libs r_core)
+# Keep relative paths anchored at the caller's directory across make -C.
+path_arg = $(if $($(1)),$(1)="$(if $(filter /%,$($(1))),,$(CURDIR)/)$($(1))")
 
-check: all
-	python3 test.py "$(R2)" ./$(PLUGIN)
+$(TARGETS):
+	@$(MAKE) --no-print-directory -C "$(CPU)" $@ $(foreach var,FILE DESTDIR PLUGINDIR,$(call path_arg,$(var)))
 
-run: all
-	$(LOCAL_R2) -c 'iH;pd 10 @@ entry0' "$(FILE)"
-
-disasm: all
-	@$(LOCAL_R2) -q -e scr.color=0 -c 'iH;pD $$SS @@ entry0' "$(FILE)"
-
-install user-install: all
-	mkdir -p "$(DESTDIR)$(PLUGINDIR)"
-	cp $(PLUGIN) "$(DESTDIR)$(PLUGINDIR)/"
-
-uninstall user-uninstall user-unintall:
-	rm -f "$(DESTDIR)$(PLUGINDIR)/$(PLUGIN)"
-
-clean:
-	rm -f $(PLUGIN)
-
-.PHONY: all check run disasm install uninstall user-install user-uninstall user-unintall clean
+.PHONY: $(TARGETS)

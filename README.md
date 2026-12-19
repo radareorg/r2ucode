@@ -1,112 +1,46 @@
-# AMD microcode for radare2
+# r2ucode
 
-One native core plugin registers the bin loader, architecture decoder and
-pseudo formatter. Build it with radare2 development headers, a C compiler and
-`pkg-config`. Tested with radare2 6.2.7. These targets open AMD family 0x17
-revision 08101004 by default.
+r2ucode provides radare2 plugins for inspecting CPU microcode. Each CPU
+backend lives in its own directory with its loader, instruction decoder,
+analysis code, build rules, tests and documentation.
 
-```sh
-make disasm   # Print the whole microcode section and exit
-make run      # Show the first two quads and stay in the r2 shell
-make check    # Check decoding and ESIL with Python 3 and r2
-```
+| Backend | Support |
+| --- | --- |
+| [AMD](amd/README.md) | Patch headers, pre-Zen triads, Zen quads, pseudo syntax and partial ESIL |
 
-Set `FILE` to choose another patch. For example, to see pre-Zen triads, run
+## Build and run
 
-```sh
-make disasm FILE="$(echo ../amd-ucode-collection/patches/family0f*rev02000008*.bin)"
-```
-
-Use `make user-install` to copy the library to `r2 -H R2_USER_PLUGINS`.
-Remove it with `make user-uninstall` (alias `make user-unintall`). Remove any
-older standalone amducode plugins and `amducode.r2.js` before upgrading.
-
-To run the local build on macOS, load it before opening the file with `-I`.
+Install radare2 with its development headers, a C compiler and `pkg-config`.
+The tests also use Python 3.
 
 ```sh
 make
-sample=$(echo ../amd-ucode-collection/patches/family17*rev08101004*.bin)
-r2 -NN -I ./core_amducode.dylib "$sample"
+make check
+make disasm FILE=/path/to/patch.bin
+make r2 FILE=/path/to/patch.bin
 ```
 
-With lowercase `-i` the plugin runs `obf` for recognized AMD patches opened
-as raw files. The `ucode` commands also work with `-n`. The library needs
-an r2 core to register the other three plugins.
+`make run` displays the first instructions and opens the r2 shell.
+Use `make user-install` to install the selected plugin in the radare2 user
+plugin directory and `make user-uninstall` to remove it.
 
-| Command | Output |
-| --- | --- |
-| `iH`, `iHj` | Family, CPUID, revision, date, loader, encryption and group count |
-| `ih`, `iS` | Header fields and section boundaries |
-| `is` | Active match slots with ROM addresses, located at their file registers |
-| `pd 10 @ entry0` | Micro-ops and sequence words from the first group |
-| `e asm.pseudo=true` | Show group, slot, assignments and conditional branches |
-| `aoj 1 @ 0x390` | Operands, register accesses, logical word and ESIL |
-| `ucode 4` | Header, active ROM matches and first four groups |
-| `ucodej` | All groups as JSON, with lossless hexadecimal words |
+## CPU backends
 
-Addresses are file offsets. `entry0` marks the first group for navigation.
-Each group ends with a 32-bit sequence word. Use `pd` or `pdj` for long
-listings because `pi` on this r2 build can lose position across block boundaries.
+The root Makefile discovers backend directories by their Makefiles and
+selects the first one alphabetically. AMD is currently the only backend.
+Use `CPU` to select one explicitly or run make in that directory.
 
-* Families 0x0f–0x12 use 28-byte triads. The decoder undoes the word rotations
-  and inversion on the fly, following Antonio Vázquez Blanco's
-  [Java codec](../PreZenTriadCodec.java) and [SLEIGH tables](../AMDuCodePreZen.sinc).
-  Local branch targets include the file offset of the triad array.
-* Plaintext Zen patches use 36-byte quads. The family 0x17 sample above has
-  64 quads at `0x380`. Its first recognized arithmetic instruction is
-  `add.q reg13, reg13, 0x200` at `0x390`. The decoder follows the
-  [ZenUtils instruction definitions](https://github.com/AngryUEFI/ZenUtils/blob/main/zenutils/arch/zen_base.yaml)
-  and [sequence decoder](https://github.com/AngryUEFI/ZenUtils/blob/main/zenutils/arch/registry.py)
-  for Zen 1 and 2. Later families use matching fields on a best-effort basis.
-  Additional names come from the [RISC86 reference](https://github.com/google/security-research/blob/master/pocs/cpus/entrysign/zentool/docs/reference.md),
-  [field layouts](https://github.com/google/security-research/blob/master/pocs/cpus/entrysign/zentool/ucode.h)
-  and [opcode numbers](https://github.com/google/security-research/blob/master/pocs/cpus/entrysign/zentool/risc86.h).
-
-Unknown encodings appear as `unk_op`, `uop` or `sw_raw`. Use `ucodej` for
-the logical words in hex, including all undecoded fields.
-
-Encrypted payloads and the unmodeled portions of families 0x14–0x16 stay
-read-only data. Use `px @ section.encrypted` or `px @ section.data`.
-
-## Analysis and ESIL
-
-Try this in `make run` with the default sample. The final command prints
-`0x203` after adding 512 to 3.
-
-```text
-s 0x390
-aoj 1
-aei
-aeip
-aer reg13=3
-aes
-aer reg13
+```sh
+make CPU=amd check
+make -C amd check
 ```
 
-* `opex.raw` is the logical instruction or sequence word. `val` is the
-  decoded immediate or microcode address. Family 0x17 targets in patch
-  RAM (`0x1fc0`–`0x1fff`) map to file offsets when the quad exists.
-  External targets have `opex.external=true` and no local `jump` edge.
-* Zen suffixes `z` and `c` read flags, `Z` and `C` write them, and `n`
-  selects native `zf` and `cf` in place of microcode `uzf` and `ucf`.
-  The final `b`, `w`, `d` or `q` gives the width. A `?` marks an unknown width.
-* ESIL steps one slot at a time. Segment registers such as `ls` and `msr2`
-  act as bases in the emulator's address space. External transfers set
-  `rom` and completion sets `done`. Inspect those registers before stepping
-  further. `opex.immediate` records sequence timing where available.
-* The model omits parallel issue, delayed sequencing and device effects.
-  It treats `sub2` as subtraction and `movxy` as a choice between inputs.
-  Pre-Zen memory operands use flat addresses. Special predicates such as
-  `ezf` are independent inputs. These are analysis approximations.
-* `opex.modeled=false` and ESIL `TRAP` mark unsupported semantics, including
-  unknown words, unresolved wide immediates and internal operations such
-  as `div1`, `div2`, `scl`, `scr`, `nadd` and `add3`. This trap is an emulator
-  diagnostic. The decoder preserves the encoding for further analysis.
+Build products stay in the selected directory. For example, on macOS you
+can test a local build with `r2 -NN -I ./amd/core_amducode.dylib patch.bin`.
+After installation, run `r2 patch.bin` to use your installed plugins.
 
-`make check` runs the 12 ZenUtils instruction examples and exercises ESIL
-in isolated sessions. It also checks the Zen and pre-Zen examples above
-when the sibling sample collection is present.
+To add a CPU, create a sibling directory alongside `amd/` with its own
+Makefile and README. Implement the targets listed in the [root Makefile](Makefile)
+and keep CPU-specific file formats, examples and tests in that directory.
 
-The format and triad decoding follow the sibling
-[amd-ucode-patch](../amd-ucode-patch) parser by Antonio Vázquez Blanco and
-Kaya Erchiran. Licensed under GPL-2.0-or-later.
+Licensed under GPL-2.0-or-later.
