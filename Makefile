@@ -10,7 +10,7 @@ CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
 
 all: $(PLUGIN)
 
-$(PLUGIN): $(SRC) amducode.h
+$(PLUGIN): $(SRC) amducode.h esil_amducode.inc.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden -fPIC -shared $(LDFLAGS) -o $@ $(SRC) $(shell $(PKG_CONFIG) --cflags --libs r_core)
 
 run: all
