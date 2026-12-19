@@ -13,6 +13,9 @@ all: $(PLUGIN)
 $(PLUGIN): $(SRC) amducode.h esil_amducode.inc.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden -fPIC -shared $(LDFLAGS) -o $@ $(SRC) $(shell $(PKG_CONFIG) --cflags --libs r_core)
 
+check: all
+	python3 test.py "$(R2)" ./$(PLUGIN)
+
 run: all
 	$(LOCAL_R2) -c 'iH;pd 10 @@ entry0' "$(FILE)"
 
@@ -29,4 +32,4 @@ uninstall user-uninstall user-unintall:
 clean:
 	rm -f $(PLUGIN)
 
-.PHONY: all run disasm install uninstall user-install user-uninstall user-unintall clean
+.PHONY: all check run disasm install uninstall user-install user-uninstall user-unintall clean
