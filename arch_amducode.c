@@ -61,12 +61,6 @@ static const char *const zen_regs[] = {
 
 #undef OP
 
-// Each pre-Zen dword is rotated by its word index in the triad array.
-static ut32 triad_word(const ut8 *bytes, unsigned index) {
-	ut32 v = ~r_read_le32 (bytes);
-	return (v >> (index & 31)) | (v << ((-index) & 31));
-}
-
 static ut64 triad_target(RArchSession *s, RAnalOp *op) {
 	ut32 target = (op->val & 0xfff) * AMD_TRIAD;
 	// Local triad 0 starts after the header and matches. ROM targets are external.
@@ -236,15 +230,10 @@ static bool decode(RArchSession *s, RAnalOp *op, RArchDecodeMask mask) {
 	const bool disasm = mask & R_ARCH_OP_MASK_DISASM;
 	op->size = size;
 	op->type = R_ANAL_OP_TYPE_UNK;
+	op->val = amd_word (b, offset, triad, seq);
 	if (triad) {
-		unsigned index = offset / 4;
-		op->val = triad_word (b, index);
-		if (!seq) {
-			op->val |= (ut64)triad_word (b + 4, index + 1) << 32;
-		}
 		prezen (s, op, disasm);
 	} else {
-		op->val = seq? r_read_le32 (b): r_read_le64 (b);
 		zen (op, disasm);
 	}
 	return true;
@@ -288,11 +277,3 @@ RArchPlugin r_arch_plugin_amducode = {
 	.regs = regs,
 	.decode = decode,
 };
-
-#ifndef R2_PLUGIN_INCORE
-R_API RLibStruct radare_plugin = {
-	.type = R_LIB_TYPE_ARCH,
-	.data = &r_arch_plugin_amducode,
-	.version = R2_VERSION
-};
-#endif

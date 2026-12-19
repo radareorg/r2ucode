@@ -57,4 +57,46 @@ static inline unsigned amd_stride(const char *cpu, ut64 *offset) {
 	return 0;
 }
 
+typedef struct {
+	const AmdLayout *layout;
+	ut8 header[AMD_HEADER];
+	ut8 body[AMD_BODY_HEADER];
+	ut32 family, cpuid, size, code_size;
+	bool encrypted;
+} AmdPatch;
+
+bool amd_patch_read(RBuffer *buf, AmdPatch *p);
+
+static inline int amd_slots(const AmdPatch *p) {
+	return p->encrypted? 0: p->layout->matches * (p->family >= 0x17? 2: 1);
+}
+
+static inline ut32 amd_slot_offset(const AmdPatch *p, int slot) {
+	return amd_data_offset (p->layout) + 4 * (p->family >= 0x17? slot / 2: slot);
+}
+
+static inline int amd_match(const AmdPatch *p, RBuffer *buf, int slot) {
+	ut32 reg = r_buf_read_le32_at (buf, amd_slot_offset (p, slot));
+	if (p->family >= 0x17) {
+		reg >>= (slot & 1) * 14;
+		return reg & 0x2000? (int)(reg & 0x1fff): -1;
+	}
+	return (ut16)reg == 0xffff? -1: (ut16)reg;
+}
+
+// Each pre-Zen dword is rotated by its word index in the triad array.
+static inline ut32 triad_word(const ut8 *bytes, unsigned index) {
+	ut32 v = ~r_read_le32 (bytes);
+	return (v >> (index & 31)) | (v << ((-index) & 31));
+}
+
+static inline ut64 amd_word(const ut8 *b, ut64 offset, bool triad, bool seq) {
+	if (!triad) {
+		return seq? r_read_le32 (b): r_read_le64 (b);
+	}
+	unsigned index = offset / 4;
+	ut64 lo = triad_word (b, index);
+	return seq? lo: lo | ((ut64)triad_word (b + 4, index + 1) << 32);
+}
+
 #endif

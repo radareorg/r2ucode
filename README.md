@@ -1,8 +1,9 @@
 # AMD microcode for radare2
 
-Both commands below build the C plugins and TypeScript inspector, then open
-the family 0x17 patch with revision 08101004. They need radare2, its development
-headers, `pkg-config` and `tsc`. Tested with radare2 6.2.7.
+One native core plugin registers the bin loader, architecture decoder and
+pseudo formatter. Build it with radare2 development headers, a C compiler and
+`pkg-config`. Tested with radare2 6.2.7. These targets open AMD family 0x17
+revision 08101004 by default.
 
 ```sh
 make disasm   # Print the whole microcode section and exit
@@ -15,23 +16,20 @@ Set `FILE` to choose another patch. For example, to see pre-Zen triads, run
 make disasm FILE="$(echo ../amd-ucode-collection/patches/family0f*rev02000008*.bin)"
 ```
 
-Use `make user-install` to install all plugins under `r2 -H R2_USER_PLUGINS`.
-Remove them with `make user-uninstall` (alias `make user-unintall`).
-For the C plugins alone, use `make`, `make install` and `make uninstall`.
+Use `make user-install` to copy the library to `r2 -H R2_USER_PLUGINS`.
+Remove it with `make user-uninstall` (alias `make user-unintall`). Remove any
+older standalone amducode plugins and `amducode.r2.js` before upgrading.
 
-To run a local build directly on macOS, load native plugins before opening
-the file with uppercase `-I`. Use lowercase `-i` for the QuickJS script.
+To run the local build on macOS, load it before opening the file with `-I`.
 
 ```sh
-make all ts
+make
 sample=$(echo ../amd-ucode-collection/patches/family17*rev08101004*.bin)
-r2 -NN -I arch_amducode.dylib -I bin_amducode.dylib -I asm_amducode.dylib \
-   -i amducode.r2.js "$sample"
+r2 -NN -I ./core_amducode.dylib "$sample"
 ```
 
-If the native plugins were loaded late with `-i`, the script runs `obf` on
-recognized patches that r2 opened as raw files. The ASM plugin supplies
-the optional pseudo syntax.
+With lowercase `-i` the plugin runs `obf` for recognized AMD patches opened
+as raw files. The `ucode` commands also work with `-n`.
 
 | Command | Output |
 | --- | --- |
@@ -61,16 +59,6 @@ the logical words in hex, including all undecoded fields.
 
 Encrypted payloads and the unmodeled portions of families 0x14–0x16 stay
 read-only data. Use `px @ section.encrypted` or `px @ section.data`.
-
-## Optional TypeScript command
-
-The QuickJS core plugin reads the current file independently of the C plugins.
-Build it with `tsc` and load it with `-i`.
-
-```sh
-make ts
-r2 -n -i amducode.r2.js "$sample"
-```
 
 `ucode 4` prints the header, ROM matches and first four groups. `ucodej`
 returns all groups as JSON, with hexadecimal strings for lossless 64-bit values.

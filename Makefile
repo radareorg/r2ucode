@@ -2,41 +2,31 @@ R2 ?= r2
 PKG_CONFIG ?= pkg-config
 EXT := $(shell $(R2) -H R2_LIBEXT)
 PLUGINDIR ?= $(shell $(R2) -H R2_USER_PLUGINS)
-PLUGINS = bin_amducode.$(EXT) arch_amducode.$(EXT) asm_amducode.$(EXT)
+PLUGIN = core_amducode.$(EXT)
+SRC = core_amducode.c bin_amducode.c arch_amducode.c asm_amducode.c
 FILE ?= $(firstword $(wildcard ../amd-ucode-collection/patches/family17*rev08101004*.bin))
-LOCAL_R2 = $(R2) -NN $(addprefix -I ,$(PLUGINS)) -i amducode.r2.js
+LOCAL_R2 = $(R2) -NN -I ./$(PLUGIN)
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
 
-all: $(PLUGINS)
+all: $(PLUGIN)
 
-%_amducode.$(EXT): %_amducode.c amducode.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $< $(shell $(PKG_CONFIG) --cflags --libs r_$*)
+$(PLUGIN): $(SRC) amducode.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fvisibility=hidden -fPIC -shared $(LDFLAGS) -o $@ $(SRC) $(shell $(PKG_CONFIG) --cflags --libs r_core)
 
-ts: amducode.r2.js
-
-amducode.r2.js: amducode.ts
-	tsc --strict --target es2020 --outFile $@ $<
-
-run: all ts
+run: all
 	$(LOCAL_R2) -c 'iH;pd 10 @@ entry0' "$(FILE)"
 
-disasm: all ts
+disasm: all
 	@$(LOCAL_R2) -q -e scr.color=0 -c 'iH;pD $$SS @@ entry0' "$(FILE)"
 
-install: all
+install user-install: all
 	mkdir -p "$(DESTDIR)$(PLUGINDIR)"
-	cp $(PLUGINS) "$(DESTDIR)$(PLUGINDIR)/"
+	cp $(PLUGIN) "$(DESTDIR)$(PLUGINDIR)/"
 
-uninstall:
-	cd "$(DESTDIR)$(PLUGINDIR)" && rm -f $(PLUGINS)
-
-user-install: install ts
-	cp amducode.r2.js "$(DESTDIR)$(PLUGINDIR)/"
-
-user-uninstall user-unintall: uninstall
-	rm -f "$(DESTDIR)$(PLUGINDIR)/amducode.r2.js"
+uninstall user-uninstall user-unintall:
+	rm -f "$(DESTDIR)$(PLUGINDIR)/$(PLUGIN)"
 
 clean:
-	rm -f $(PLUGINS) amducode.r2.js
+	rm -f $(PLUGIN)
 
-.PHONY: all ts run disasm install uninstall user-install user-uninstall user-unintall clean
+.PHONY: all run disasm install uninstall user-install user-uninstall user-unintall clean

@@ -2,14 +2,6 @@
 #include <r_bin.h>
 #include "amducode.h"
 
-typedef struct {
-	const AmdLayout *layout;
-	ut8 header[AMD_HEADER];
-	ut8 body[AMD_BODY_HEADER];
-	ut32 family, cpuid, size, code_size;
-	bool encrypted;
-} AmdPatch;
-
 static bool parse(RBuffer *buf, AmdPatch *p) {
 	ut64 size = r_buf_size (buf);
 	ut8 *h = p->header;
@@ -80,10 +72,9 @@ static bool check(RBinFile *bf, RBuffer *buf) {
 	return parse (buf, &patch);
 }
 
-static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
-	AmdPatch *p = R_NEW0 (AmdPatch);
+bool amd_patch_read(RBuffer *buf, AmdPatch *p) {
+	*p = (AmdPatch){0};
 	if (!parse (buf, p)) {
-		free (p);
 		return false;
 	}
 	if (p->code_size && p->family >= 0x17) {
@@ -93,7 +84,6 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 		ut32 n = 0;
 		while (n + AMD_QUAD <= p->code_size) {
 			if (r_buf_read_at (buf, code + n, quad, AMD_QUAD) != AMD_QUAD) {
-				free (p);
 				return false;
 			}
 			if (r_mem_is_zero (quad, AMD_QUAD)) {
@@ -102,6 +92,15 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 			n += AMD_QUAD;
 		}
 		p->code_size = n;
+	}
+	return true;
+}
+
+static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
+	AmdPatch *p = R_NEW (AmdPatch);
+	if (!amd_patch_read (buf, p)) {
+		free (p);
+		return false;
 	}
 	bf->bo->bin_obj = p;
 	return true;
@@ -205,22 +204,17 @@ static bool symbols(RBinFile *bf) {
 	if (p->encrypted) {
 		return true;
 	}
-	const bool zen = p->family >= 0x17;
-	for (int i = 0; i < p->layout->matches; i++) {
-		ut32 off = amd_data_offset (p->layout) + 4 * i;
-		ut32 reg = r_buf_read_le32_at (bf->buf, off);
-		for (int j = 0; j < (zen? 2: 1); j++, reg >>= 14) {
-			ut32 rom = reg & (zen? 0x1fff: 0xffff);
-			if (zen? !(reg & 0x2000): rom == 0xffff) {
-				continue;
-			}
-			RBinSymbol *s = RVecRBinSymbol_emplace_back (syms);
-			s->ordinal = zen? 2 * i + j: i;
-			s->name = r_bin_name_new_from (r_str_newf ("match.%u.rom_%04x", s->ordinal, rom));
-			s->paddr = s->vaddr = off;
-			s->attr.size = 4;
-			s->type = R_BIN_TYPE_OBJECT_STR;
+	for (int slot = 0; slot < amd_slots (p); slot++) {
+		int rom = amd_match (p, bf->buf, slot);
+		if (rom < 0) {
+			continue;
 		}
+		RBinSymbol *s = RVecRBinSymbol_emplace_back (syms);
+		s->ordinal = slot;
+		s->name = r_bin_name_new_from (r_str_newf ("match.%d.rom_%04x", slot, rom));
+		s->paddr = s->vaddr = amd_slot_offset (p, slot);
+		s->attr.size = 4;
+		s->type = R_BIN_TYPE_OBJECT_STR;
 	}
 	return true;
 }
@@ -282,11 +276,3 @@ RBinPlugin r_bin_plugin_amducode = {
 	.entries = entries,
 	.fields = fields,
 };
-
-#ifndef R2_PLUGIN_INCORE
-R_API RLibStruct radare_plugin = {
-	.type = R_LIB_TYPE_BIN,
-	.data = &r_bin_plugin_amducode,
-	.version = R2_VERSION
-};
-#endif
