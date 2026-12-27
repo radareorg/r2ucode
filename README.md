@@ -6,7 +6,7 @@ analysis code, build rules, tests and documentation.
 
 | Backend | Support |
 | --- | --- |
-| [AMD](amd/README.md) | Patch headers, pre-Zen triads, Zen quads, pseudo syntax and partial ESIL |
+| [AMD](amd/README.md) | Patch identity and diagnostics, pre-Zen triads, Zen quads, hooks, pseudo syntax and partial ESIL |
 
 ## Build and run
 

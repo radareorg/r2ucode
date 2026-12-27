@@ -5,7 +5,7 @@
 static const char *infix(const char *name) {
 	static const struct { const char *name, *symbol; } ops[] = {
 		{ "add", "+" }, { "adc", "+" }, { "sub", "-" }, { "sub2", "-" },
-		{ "sbb", "-" }, { "xor", "^" }, { "or", "|" }, { "and", "&" },
+		{ "sbb", "-" }, { "xor", "^" }, { "or", "|" }, { "and", "&" }, { "and2", "&" },
 		{ "imul", "*" }, { "mul", "*" }, { "mulel", "*" }, { "shl", "<<" },
 		{ "shr", ">>" }, { "sll", "<<" }, { "srl", ">>" }
 	};
@@ -84,6 +84,12 @@ static char *expression(const char *text, bool triad, char writes[16]) {
 	const char *a = n == 4? src: dst;
 	const char *b = n == 4? last: src;
 	const char *symbol = infix (name);
+	if (IS (subb)) {
+		return r_str_newf ("%s = %s - %s - 1", dst, a, b);
+	}
+	if (IS (rsub) || IS (rsbb)) {
+		return r_str_newf ("%s = %s - %s%s", dst, b, a, IS (rsbb)? (native? " - cf": " - ucf"): "");
+	}
 	if (symbol) {
 		const char *carry = IS (adc)? (native? " + cf": " + ucf"): IS (sbb)? (native? " - cf": " - ucf"): "";
 		return r_str_newf ("%s = %s %s %s%s", dst, a, symbol, b, carry);
@@ -96,7 +102,7 @@ static char *expression(const char *text, bool triad, char writes[16]) {
 		snprintf (address, sizeof (address), "[%s%s%s]", src, n == 4? " + ": "", n == 4? last: "");
 		return r_str_newf ("%s = %s", IS (ld)? dst: address, IS (ld)? address: dst);
 	}
-	if (IS (mov) || IS (movxy_y) || IS (writepc) || IS (not)) {
+	if (IS (mov) || IS (mova) || IS (movxy_y) || IS (writepc) || IS (not)) {
 		return r_str_newf ("%s = %s%s", IS (writepc)? "pcd": dst, IS (not)? "~": "", b);
 	}
 	if (IS (movxy_x)) {
@@ -108,7 +114,7 @@ static char *expression(const char *text, bool triad, char writes[16]) {
 	if (IS (cmp) || IS (test)) {
 		return r_str_newf ("flags = %s %s %s", a, IS (cmp)? "-": "&", b);
 	}
-	if (IS (bswap) || IS (popcnt)) {
+	if (IS (bswap) || IS (popcnt) || IS (lzcnt)) {
 		return r_str_newf ("%s = %s(%s)", dst, name, b);
 	}
 	if (IS (lea)) {

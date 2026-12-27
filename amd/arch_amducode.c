@@ -39,16 +39,23 @@ static const char *const prezen_cc[] = {
 	"SF", "nSF", "PF", "nPF", "SxOF", "nSxOF", "SxOvZF", "nSxOvZF"
 };
 
-// ZenUtils' ZenBase tables, plus the older RISC86 names where available.
+// ZenUtils' ZenBase tables, plus the older RISC86 names where available. The
+// operations after 0xb0 below are the ones only the Ghidra SLEIGH model names:
+// the constant-borrow subtract (subb), reversed subtracts, and-not, the alternate
+// mov encodings, mova, rol1, lzcnt and crc32c. Where both models name an
+// operation (0x19 nsub or subb, 0x5c add2 or addo, 0x5e add3 or add, 0x72 sbit or
+// bitrev) the ZenUtils name stays and the operation stays unmodeled.
 static const AmdOpcode zen_ops[256] = {
-	OP (0x19, nsub, SUB), OP (0x40, shl, SHL), OP (0x41, scl, SHL),
-	OP (0x42, rol, ROL), OP (0x44, rcl, ROL), OP (0x46, rrd, UNK),
+	OP (0x18, subb, SUB), OP (0x19, nsub, SUB), OP (0x1a, subb, SUB), OP (0x1b, subb, SUB),
+	OP (0x40, shl, SHL), OP (0x41, scl, SHL),
+	OP (0x42, rol, ROL), OP (0x43, rol1, ROL), OP (0x44, rcl, ROL), OP (0x46, rrd, UNK),
 	OP (0x47, src, UNK), OP (0x48, shr, SHR), OP (0x49, scr, SHR),
-	OP (0x4a, ror, ROR), OP (0x4c, rcr, ROR), OP (0x4e, sar, SAR),
-	OP (0x4f, srd, UNK), OP (0x50, sub, SUB), OP (0x52, sbb, SUB),
-	OP (0x55, nadd, ADD), OP (0x5c, add2, ADD), OP (0x5d, adc, ADD),
+	OP (0x4a, ror, ROR), OP (0x4c, rcr, ROR), OP (0x4d, mova, MOV), OP (0x4e, sar, SAR),
+	OP (0x4f, srd, UNK), OP (0x50, sub, SUB), OP (0x51, subb, SUB), OP (0x52, sbb, SUB),
+	OP (0x54, rsub, SUB), OP (0x55, nadd, ADD), OP (0x56, rsbb, SUB),
+	OP (0x5c, add2, ADD), OP (0x5d, adc, ADD),
 	OP (0x5e, add3, ADD), OP (0x5f, add, ADD), OP (0x60, mul, MUL),
-	OP (0x70, popcnt, MOV), OP (0x72, sbit, UNK),
+	OP (0x70, popcnt, MOV), OP (0x72, sbit, UNK), OP (0x73, lzcnt, MOV), OP (0x7b, crc32c, CRYPTO),
 	OP (0x90, movxy_x, MOV), OP (0x91, movxy_y, MOV),
 	OP (0x92, movxy_b, CMOV), OP (0x93, movxy_nb, CMOV),
 	OP (0x94, movxy_z, CMOV), OP (0x95, movxy_nz, CMOV),
@@ -57,7 +64,9 @@ static const AmdOpcode zen_ops[256] = {
 	OP (0x9a, movxy_le, CMOV), OP (0x9b, movxy_g, CMOV),
 	OP (0x9c, movxy_s, CMOV), OP (0x9e, movxy_ns, CMOV),
 	OP (0xa0, mov, MOV), OP (0xa9, bswap, MOV), OP (0xb0, and, AND),
-	OP (0xb5, xor, XOR), OP (0xbe, or, OR), OP (0xff, nop, NOP)
+	OP (0xb1, andn, AND), OP (0xb3, andn, AND), OP (0xb5, xor, XOR),
+	OP (0xb6, mov, MOV), OP (0xbe, or, OR), OP (0xc2, mov, MOV), OP (0xd0, mov, MOV),
+	OP (0xff, nop, NOP)
 };
 
 static const char *const zen_regs[] = {
@@ -103,7 +112,7 @@ typedef struct {
 	const char *name, *dst, *lhs, *rhs;
 	const char *segment, *base, *index;
 	const Predicate *pred;
-	bool inverse, triad, three, branch, external, incomplete, immediate;
+	bool inverse, triad, three, branch, external, incomplete, immediate, alu_mem;
 } AmdInsn;
 
 #define IS(x) (!strcmp (d->name, #x))
@@ -142,9 +151,10 @@ static void branch(RArchSession *s, RAnalOp *op, AmdInsn *d, const char *name) {
 	RBinSection *sec = section_at (s, op->addr);
 	ut64 delta = op->val * AMD_TRIAD;
 	if (!d->triad) {
-		// Zen1/2 patch RAM occupies 0x1fc0..0x1fff. ROM addresses are not file offsets.
-		delta = op->val >= 0x1fc0 && r_str_eq (s->config->cpu, "fam17")
-			? (op->val - 0x1fc0) * AMD_QUAD: UT64_MAX;
+		// Patch RAM sits at the top of the 13-bit space: 0x1fc0 on Zen 1 and 2,
+		// 0x1f80 on Zen 3 and 4, 0x1e8f on Zen 5 and 6. ROM addresses are not file offsets.
+		const AmdLayout *l = amd_layout (s->config->cpu);
+		delta = l && l->ram_base && op->val >= (ut64)l->ram_base? (op->val - l->ram_base) * AMD_QUAD: UT64_MAX;
 	}
 	if (sec && delta < sec->vsize && !strcmp (sec->name, d->triad? "triads": "quads")) {
 		op->jump = sec->vaddr + delta;
@@ -190,8 +200,7 @@ static void sequence(RArchSession *s, RAnalOp *op, AmdInsn *d) {
 	}
 }
 
-static void memory(RAnalOp *op, AmdInsn *d, const char *seg, const char *base, const char *index, ut32 disp) {
-	const bool load = op->type == R_ANAL_OP_TYPE_LOAD;
+static void memory(RAnalOp *op, AmdInsn *d, bool load, const char *seg, const char *base, const char *index, ut32 disp) {
 	d->segment = seg;
 	d->base = base;
 	d->index = index;
@@ -225,7 +234,7 @@ static void prezen(RArchSession *s, RAnalOp *op, AmdInsn *d) {
 	d->rhs = v >> 23 & 1? prezen_regs[v >> 9 & 63]: NULL;
 	d->imm = (ut16)v;
 	if (IS (ld) || IS (st)) {
-		memory (op, d, NULL, d->three? d->lhs: d->rhs, d->three? d->rhs: NULL, d->rhs? 0: d->imm);
+		memory (op, d, IS (ld), NULL, d->three? d->lhs: d->rhs, d->three? d->rhs: NULL, d->rhs? 0: d->imm);
 	} else if (IS (crash)) {
 		op->eob = true;
 		op->direction = R_ANAL_OP_DIR_EXEC;
@@ -273,14 +282,25 @@ static void zen(RArchSession *s, RAnalOp *op, AmdInsn *d, ut64 offset) {
 	d->lhs = zen_regs[v >> 26 & 31];
 	unsigned rt = v >> 21 & 31;
 	d->rhs = zen_regs[rt];
+	unsigned disp = (v & 0x3ff) << ((v >> 19 & 1)? 3: 0);
 	if ((mem == 1 && id == 0xde) || (mem == 2 && id == 0xa0)) {
 		d->name = mem == 1? "ld": "st";
 		op->type = mem == 1? R_ANAL_OP_TYPE_LOAD: R_ANAL_OP_TYPE_STORE;
-		unsigned disp = (v & 0x3ff) << ((v >> 19 & 1)? 3: 0);
-		memory (op, d, segments[v >> 10 & 15], d->lhs, rt? d->rhs: NULL, disp);
+		memory (op, d, mem == 1, segments[v >> 10 & 15], d->lhs, rt? d->rhs: NULL, disp);
 		return;
 	}
-	if (mem || (id < 0x20 && id != 0x19)) {
+	// Load-execute: rd = rs OP seg:[rt + offset]. The Ghidra model shows rs as the
+	// ALU source and rt as the address base, and marks that unconfirmed. It also
+	// shows the offset as stored, where ld and st scale it when bit 19 is set.
+	if (mem == 1 && (id == 0x5f || id == 0x50 || id == 0x51 || id == 0xbe)) {
+		d->name = zen_ops[id].name;
+		op->type = zen_ops[id].type;
+		d->three = true;
+		d->alu_mem = true;
+		memory (op, d, true, segments[v >> 10 & 15], d->rhs, NULL, v & 0x3ff);
+		return;
+	}
+	if (mem || (id < 0x20 && !zen_ops[id].name)) {
 		d->name = "uop";
 		return;
 	}
@@ -289,6 +309,9 @@ static void zen(RArchSession *s, RAnalOp *op, AmdInsn *d, ut64 offset) {
 		ins = (AmdOpcode){ "sub2", R_ANAL_OP_TYPE_SUB };
 	} else if (id == 0x30 && (v >> 59 & 7) >= 6) {
 		ins = (AmdOpcode){ "and", R_ANAL_OP_TYPE_AND };
+	} else if (id >= 0x30 && id < 0x40) {
+		// The low nibble only changes flags and size: one operation, rs & src2.
+		ins = (AmdOpcode){ "and2", R_ANAL_OP_TYPE_AND };
 	}
 	d->name = ins.name? ins.name: "unk_op";
 	op->type = ins.name? ins.type: R_ANAL_OP_TYPE_UNK;
@@ -298,7 +321,13 @@ static void zen(RArchSession *s, RAnalOp *op, AmdInsn *d, ut64 offset) {
 	if (op->type == R_ANAL_OP_TYPE_CMOV) {
 		condition (d, op, id & 15);
 	}
-	d->three = !IS (mov);
+	// mov, popcnt and lzcnt read only the second source. mova copies rs and has
+	// no second source at all.
+	d->three = !IS (mov) && !IS (popcnt) && !IS (lzcnt) && !IS (mova);
+	if (IS (mova)) {
+		d->rhs = d->lhs;
+		return;
+	}
 	if (v >> 19 & 1) {
 		d->rhs = NULL;
 		d->imm = (ut16)v;
@@ -342,12 +371,15 @@ static char *disassemble(const RAnalOp *op, const AmdInsn *d) {
 	}
 	flags[n] = "?bw?d???q"[d->width];
 	if (d->segment) {
-		char addr[80], disp[16] = {0};
+		char addr[80], disp[24] = {0};
 		if (op->disp) {
 			snprintf (disp, sizeof (disp), "+0x%" PFMT64x, op->disp);
 		}
 		snprintf (addr, sizeof (addr), "%s:[%s%s%s%s]", d->segment, d->base,
 			d->index? "+": "", d->index? d->index: "", disp);
+		if (d->alu_mem) {
+			return r_str_newf ("%s.%s %s, %s, %s", d->name, flags, d->dst, d->lhs, addr);
+		}
 		bool load = op->type == R_ANAL_OP_TYPE_LOAD;
 		return r_str_newf ("%s.%s %s, %s", d->name, flags, load? d->dst: addr, load? addr: d->dst);
 	}
@@ -368,12 +400,14 @@ static bool has_model(const RAnalOp *op, const AmdInsn *d) {
 		return true;
 	}
 	// The sources name these operations but don't describe their internal steps.
-	return d->width && !IS (div1) && !IS (div2) && !IS (scl) && !IS (scr)
-		&& !IS (nadd) && !IS (nsub) && !IS (add2) && !IS (add3);
+	// A load-execute operation has unconfirmed operand roles, and lzcnt and crc32c
+	// are named without a description.
+	return d->width && !d->alu_mem && !IS (div1) && !IS (div2) && !IS (scl) && !IS (scr)
+		&& !IS (nadd) && !IS (nsub) && !IS (add2) && !IS (add3) && !IS (lzcnt) && !IS (crc32c);
 }
 
 static bool carry_in(const AmdInsn *d) {
-	return IS (adc) || IS (sbb) || IS (rcl) || IS (rcr);
+	return IS (adc) || IS (sbb) || IS (rsbb) || IS (rcl) || IS (rcr);
 }
 
 static bool compare(const AmdInsn *d) {
@@ -416,19 +450,26 @@ static int operands(const RAnalOp *op, const AmdInsn *d, RArchValue *args) {
 	if (op->size == 4 || op->type == R_ANAL_OP_TYPE_UNK || IS (nop) || IS (crash)) {
 		return 0;
 	}
+	const RArchValue mem = { .type = R_ANAL_VAL_MEM, .access = R_PERM_R, .reg = d->base,
+		.regdelta = d->index, .seg = d->segment, .delta = op->disp, .memref = d->width };
+	if (d->alu_mem) {
+		args[0] = regval (d->dst, R_PERM_W);
+		args[1] = regval (d->lhs, R_PERM_R);
+		args[2] = mem;
+		return 3;
+	}
 	if (IS (ld) || IS (st)) {
 		bool load = IS (ld);
 		args[!load] = regval (d->dst, load? R_PERM_W: R_PERM_R);
-		args[load] = (RArchValue){ .type = R_ANAL_VAL_MEM, .access = load? R_PERM_R: R_PERM_W,
-			.reg = d->base, .regdelta = d->index, .seg = d->segment, .delta = op->disp,
-			.memref = d->width };
+		args[load] = mem;
+		args[load].access = load? R_PERM_R: R_PERM_W;
 		return 2;
 	}
 	int n = 0;
 	if (!compare (d)) {
 		args[n++] = regval (IS (writepc)? "pcd": d->dst, R_PERM_W);
 	}
-	if (!IS (mov) && !IS (not) && !IS (bswap) && !IS (popcnt) && !IS (writepc)
+	if (!IS (mov) && !IS (mova) && !IS (not) && !IS (bswap) && !IS (popcnt) && !IS (lzcnt) && !IS (writepc)
 			&& !IS (movxy_y) && !(IS (lea) && !d->three)) {
 		args[n++] = regval (d->lhs, R_PERM_R);
 	}

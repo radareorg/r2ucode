@@ -84,6 +84,12 @@ static void alu_expr(RAnalOp *op, const AmdInsn *d, const char *b, ut64 mask) {
 	const char *a = d->lhs;
 	const char *cf = flagreg (d, "cf");
 	const unsigned bits = d->width * 8;
+	if (IS (rsub) || IS (rsbb)) {
+		// Reversed subtract: the second source minus rs.
+		const char *t = a;
+		a = b;
+		b = t;
+	}
 	switch (op->type) {
 	case R_ANAL_OP_TYPE_ADD:
 	case R_ANAL_OP_TYPE_SUB:
@@ -93,6 +99,9 @@ static void alu_expr(RAnalOp *op, const AmdInsn *d, const char *b, ut64 mask) {
 		r_strbuf_appendf (sb, "%s,%s,%s", b, a, symbol);
 		if (carry_in (d)) {
 			r_strbuf_appendf (sb, ",%s,SWAP,%s", cf, symbol);
+		} else if (IS (subb)) {
+			// A constant borrow: a - b - 1.
+			r_strbuf_append (sb, ",1,SWAP,-");
 		}
 		if (d->flags & WRITE_C) {
 			// Carry/borrow from the sign bits of both inputs and the final
@@ -110,9 +119,16 @@ static void alu_expr(RAnalOp *op, const AmdInsn *d, const char *b, ut64 mask) {
 	case R_ANAL_OP_TYPE_SHR:
 	case R_ANAL_OP_TYPE_SAR:
 	case R_ANAL_OP_TYPE_ROL:
-	case R_ANAL_OP_TYPE_ROR:
+	case R_ANAL_OP_TYPE_ROR: {
+		// rol1 rotates left by the second source plus one.
+		char count[96];
+		if (IS (rol1)) {
+			snprintf (count, sizeof (count), "1,%s,+", b);
+			b = count;
+		}
 		shift_expr (op, d, b, mask);
 		return;
+	}
 	case R_ANAL_OP_TYPE_MUL:
 		if (IS (muleh) && bits == 64) {
 			r_strbuf_appendf (sb, "%s,%s,L*,POP", b, a);
@@ -149,7 +165,13 @@ static void alu_expr(RAnalOp *op, const AmdInsn *d, const char *b, ut64 mask) {
 		}
 		break;
 	default:
-		r_strbuf_appendf (sb, "%s,%s,%s", b, a, IS (or)? "|": IS (xor)? "^": "&");
+		if (IS (andn)) {
+			// 0xb1 is rs & ~src2, 0xb3 is ~rs & src2.
+			const bool swapped = d->id == 0xb3;
+			r_strbuf_appendf (sb, "%s,0x%" PFMT64x ",%s,^,&", swapped? b: a, mask, swapped? a: b);
+		} else {
+			r_strbuf_appendf (sb, "%s,%s,%s", b, a, IS (or)? "|": IS (xor)? "^": "&");
+		}
 		break;
 	}
 	if (d->flags & WRITE_C) {

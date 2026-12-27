@@ -2,98 +2,9 @@
 #include <r_bin.h>
 #include "amducode.h"
 
-static bool parse(RBuffer *buf, AmdPatch *p) {
-	ut64 size = r_buf_size (buf);
-	ut8 *h = p->header;
-	if (size <= AMD_HEADER || size > 0xffff * 16 ||
-			r_buf_read_at (buf, 0, h, AMD_HEADER) != AMD_HEADER) {
-		return false;
-	}
-	// No magic. Check the packed BCD date and the 0x80xx loader ID.
-	// One Llano build has month 13, so don't require a calendar date.
-	if (h[1] != 0x20 || !h[2] || !h[3] || h[9] != 0x80) {
-		return false;
-	}
-	for (int i = 0; i < 4; i++) {
-		if ((h[i] & 15) > 9 || (h[i] >> 4) > 9) {
-			return false;
-		}
-	}
-	ut32 rev = r_read_le32 (h + 4);
-	// Two K8 updates have an anomalous extended family byte.
-	ut32 family = (rev == 0x02000008 || rev == 0xc0012102)? 0x0f: 0x0f + h[7];
-	if (family >= R_ARRAY_SIZE (amd_layouts) || !amd_layouts[family].cpu) {
-		return false;
-	}
-	const AmdLayout *layout = &amd_layouts[family];
-	p->layout = layout;
-	p->family = family;
-	p->size = size;
-	ut32 id = r_read_le16 (h + 24);
-	ut32 data = amd_data_offset (layout);
-	if (size <= data) {
-		return false;
-	}
-	if (family <= 0x12) {
-		if (!h[10] || size != amd_code_offset (layout) + h[10] * AMD_TRIAD) {
-			return false;
-		}
-	} else if (family <= 0x15) {
-		p->encrypted = !(id & 0x800);
-		id &= ~0x800;
-		if (!p->encrypted && (size < data + 16 || r_buf_read_le32_at (buf, data + 12) != rev)) {
-			return false;
-		}
-	} else {
-		ut32 declared = r_read_le16 (h + 10) * 16;
-		if (family >= 0x19 && declared && declared != size) {
-			return false;
-		}
-		if (r_buf_read_at (buf, data - AMD_BODY_HEADER, p->body, AMD_BODY_HEADER) != AMD_BODY_HEADER ||
-				p->body[1] > 1 || r_read_le32 (p->body + 4) != rev) {
-			return false;
-		}
-		p->encrypted = p->body[1];
-	}
-	p->cpuid = ((id & 0xff00) << 8) | 0xf00 | (id & 0xff);
-	if (layout->matches && !p->encrypted) {
-		ut32 code = amd_code_offset (layout);
-		unsigned stride = family <= 0x12? AMD_TRIAD: AMD_QUAD;
-		if (size < code + stride || (family != 0x1a && (size - code) % stride)) {
-			return false;
-		}
-		p->code_size = size - code;
-	}
-	return true;
-}
-
 static bool check(RBinFile *bf, RBuffer *buf) {
-	AmdPatch patch = {0};
-	return parse (buf, &patch);
-}
-
-bool amd_patch_read(RBuffer *buf, AmdPatch *p) {
-	*p = (AmdPatch){0};
-	if (!parse (buf, p)) {
-		return false;
-	}
-	if (p->code_size && p->family >= 0x17) {
-		// An idle quad contains NOPs. The first zero quad starts the padding.
-		ut32 code = amd_code_offset (p->layout);
-		ut8 quad[AMD_QUAD];
-		ut32 n = 0;
-		while (n + AMD_QUAD <= p->code_size) {
-			if (r_buf_read_at (buf, code + n, quad, AMD_QUAD) != AMD_QUAD) {
-				return false;
-			}
-			if (r_mem_is_zero (quad, AMD_QUAD)) {
-				break;
-			}
-			n += AMD_QUAD;
-		}
-		p->code_size = n;
-	}
-	return true;
+	AmdPatch patch;
+	return amd_patch_probe (buf, &patch);
 }
 
 static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
@@ -120,29 +31,40 @@ static RVecRBinString *strings(RBinFile *bf) {
 
 static char *header(RBinFile *bf, int mode) {
 	const AmdPatch *p = bf->bo->bin_obj;
-	const ut8 *h = p->header;
-	const char *fmt = mode & R_MODE_JSON
-		? "{\"family\":\"%02x\",\"cpuid\":\"%08x\",\"revision\":\"%08x\",\"date\":\"%04x-%02x-%02x\","
-		  "\"loader\":\"%04x\",\"encrypted\":%s,\"groups\":%u}\n"
-		: "AMD family %02x CPUID %08x rev %08x %04x-%02x-%02x loader %04x encrypted %s groups %u\n";
-	return r_str_newf (fmt, p->family, p->cpuid, r_read_le32 (h + 4), r_read_le16 (h), h[3], h[2],
-		r_read_le16 (h + 8), r_str_bool (p->encrypted), p->code_size / (p->family <= 0x12? AMD_TRIAD: AMD_QUAD));
+	if (mode & R_MODE_JSON) {
+		PJ *j = pj_new ();
+		pj_o (j);
+		amd_patch_json (j, p);
+		pj_end (j);
+		char *s = r_str_newf ("%s\n", pj_string (j));
+		pj_free (j);
+		return s;
+	}
+	return amd_patch_header (p);
 }
 
 static RBinInfo *info(RBinFile *bf) {
 	const AmdPatch *p = bf->bo->bin_obj;
+	const ut8 *h = p->header;
 	RBinInfo *i = R_NEW0 (RBinInfo);
+	char *describe = amd_describe (p);
+	char *fms = amd_fms (p->family, p->model, p->stepping);
 	i->file = bf->file? strdup (bf->file): NULL;
 	i->type = strdup ("AMD microcode patch");
 	i->rclass = strdup ("amducode");
-	i->bclass = r_str_newf ("0x%08x", r_read_le32 (p->header + 4));
-	i->machine = r_str_newf ("AMD family 0x%02x CPUID 0x%08x", p->family, p->cpuid);
+	i->bclass = r_str_newf ("0x%08x", r_read_le32 (h + 4));
+	i->machine = r_str_newf ("AMD %s (%s) CPUID 0x%08x", describe, fms, p->cpuid);
+	i->subsystem = strdup (amd_uarch_name (p->uarch));
+	i->flags = r_str_newf ("build date %04x-%02x-%02x%s", r_read_le16 (h), h[3], h[2],
+		p->layout->signature? ", signed": "");
 	i->arch = strdup ("amducode");
 	i->cpu = strdup (p->encrypted? "encrypted": p->layout->cpu);
 	i->bits = 64;
 	i->has_va = true;
 	i->has_crypto = p->encrypted;
 	i->signature = p->layout->signature != 0;
+	free (describe);
+	free (fms);
 	return i;
 }
 
@@ -161,27 +83,43 @@ static void section(RBinFile *bf, const char *name, ut32 offset, ut32 size, int 
 static bool sections(RBinFile *bf) {
 	const AmdPatch *p = bf->bo->bin_obj;
 	const AmdLayout *l = p->layout;
-	ut32 data = amd_data_offset (l);
 	RVecRBinSection_clear (&bf->bo->sections_vec);
 	section (bf, "header", 0, AMD_HEADER, R_PERM_R);
 	if (l->signature) {
-		section (bf, "signature", AMD_HEADER, l->signature, R_PERM_R);
-		section (bf, "body_header", AMD_HEADER + l->signature, AMD_BODY_HEADER, R_PERM_R);
-	}
-	if (p->encrypted) {
-		section (bf, "encrypted", data, p->size - data, R_PERM_R);
-	} else if (l->matches) {
-		ut32 code = amd_code_offset (l);
-		section (bf, "matches", data, code - data, R_PERM_R);
-		section (bf, p->family <= 0x12? "triads": "quads", code, p->code_size, R_PERM_RX);
-		ut32 end = code + p->code_size;
-		section (bf, "padding", end, p->size - end, R_PERM_R);
-	} else {
-		if (p->family <= 0x15) {
-			section (bf, "frame", data, 16, R_PERM_R);
-			data += 16;
+		// Jaguar keeps an opaque block. Zen holds an RSA-2048 signature, the
+		// public key it verifies with and a Montgomery helper derived from it.
+		if (p->family == 0x16) {
+			section (bf, "signature", AMD_HEADER, l->signature, R_PERM_R);
+		} else {
+			section (bf, "signature", AMD_HEADER, 256, R_PERM_R);
+			section (bf, "modulus", AMD_HEADER + 256, 256, R_PERM_R);
+			section (bf, "check", AMD_HEADER + 512, 256, R_PERM_R);
 		}
-		section (bf, "data", data, p->size - data, R_PERM_R);
+	}
+	if (p->body_kind == AMD_BODY_MALFORMED) {
+		section (bf, "data", p->header_size, p->size - p->header_size, R_PERM_R);
+		return true;
+	}
+	if (p->has_body_header) {
+		section (bf, "body_header", p->header_size, AMD_BODY_HEADER, R_PERM_R);
+	}
+	switch (p->body_kind) {
+	case AMD_BODY_ENCRYPTED:
+		section (bf, "encrypted", p->data, p->size - p->data, R_PERM_R);
+		break;
+	case AMD_BODY_TRIADS:
+	case AMD_BODY_QUADS:
+		section (bf, "matches", p->data, p->code - p->data, R_PERM_R);
+		section (bf, p->body_kind == AMD_BODY_TRIADS? "triads": "quads", p->code, p->code_size, R_PERM_RX);
+		section (bf, "padding", p->code + p->code_size, p->trailing, R_PERM_R);
+		break;
+	case AMD_BODY_FRAME:
+		section (bf, "frame", p->data, AMD_FRAME, R_PERM_R);
+		section (bf, "data", p->data + AMD_FRAME, p->size - p->data - AMD_FRAME, R_PERM_R);
+		break;
+	default:
+		section (bf, "data", p->data, p->size - p->data, R_PERM_R);
+		break;
 	}
 	return true;
 }
@@ -191,30 +129,41 @@ static RList *entries(RBinFile *bf) {
 	RList *list = r_list_newf (free);
 	if (p->code_size) {
 		RBinAddr *a = R_NEW0 (RBinAddr);
-		a->paddr = a->vaddr = amd_code_offset (p->layout);
+		a->paddr = a->vaddr = p->code;
 		r_list_append (list, a);
 	}
 	return list;
 }
 
+static void symbol(RVecRBinSymbol *syms, const char *type, ut32 ordinal, char *name, ut32 offset, ut32 size) {
+	RBinSymbol *s = RVecRBinSymbol_emplace_back (syms);
+	s->ordinal = ordinal;
+	s->name = r_bin_name_new_from (name);
+	s->paddr = s->vaddr = offset;
+	s->attr.size = size;
+	s->type = type;
+}
+
+// Match registers name the ROM micro-addresses the patch takes over. Every group
+// is also labeled with its micro-address, as uc_XXXX. On Zen that is the address
+// in patch RAM that branch targets name. Pre-Zen branch targets index the triad
+// array, so its labels count triads from the first one.
 static bool symbols(RBinFile *bf) {
 	const AmdPatch *p = bf->bo->bin_obj;
 	RVecRBinSymbol *syms = &bf->bo->symbols_vec;
 	RVecRBinSymbol_clear (syms);
-	if (p->encrypted) {
-		return true;
-	}
 	for (int slot = 0; slot < amd_slots (p); slot++) {
-		int rom = amd_match (p, bf->buf, slot);
-		if (rom < 0) {
-			continue;
+		int rom = amd_match (p, slot);
+		if (rom >= 0) {
+			symbol (syms, R_BIN_TYPE_OBJECT_STR, slot, r_str_newf ("match.%d.rom_%04x", slot, rom),
+				amd_slot_offset (p, slot), 4);
 		}
-		RBinSymbol *s = RVecRBinSymbol_emplace_back (syms);
-		s->ordinal = slot;
-		s->name = r_bin_name_new_from (r_str_newf ("match.%d.rom_%04x", slot, rom));
-		s->paddr = s->vaddr = amd_slot_offset (p, slot);
-		s->attr.size = 4;
-		s->type = R_BIN_TYPE_OBJECT_STR;
+	}
+	const AmdLayout *l = p->layout;
+	const ut32 stride = amd_stride_of (p);
+	for (ut32 i = 0; i < p->groups && (!l->ram_groups || i < (ut32)l->ram_groups); i++) {
+		symbol (syms, R_BIN_TYPE_NOTYPE_STR, 0x100 + i, r_str_newf ("uc_%04x", l->ram_base + i),
+			p->code + i * stride, stride);
 	}
 	return true;
 }
@@ -223,37 +172,56 @@ static void field(RList *list, const char *name, ut32 off, int size, ut32 value,
 	r_list_append (list, r_bin_field_new (off, off, value, size, name, comment, NULL, false));
 }
 
+// Regions the Ghidra structures leave unmodeled. The value is the first dword.
+static void raw_field(RList *list, const AmdPatch *p, const char *name, ut32 off, int size) {
+	field (list, name, off, size, r_read_le32 (p->header + off), "unmodeled");
+}
+
 static RList *fields(RBinFile *bf) {
-	r_strf_buffer (32);
+	r_strf_buffer (96);
 	const AmdPatch *p = bf->bo->bin_obj;
 	const ut8 *h = p->header;
+	const ut32 rev = r_read_le32 (h + 4);
 	RList *list = r_list_newf (r_bin_field_free);
 	field (list, "date", 0, 4, r_read_le32 (h), r_strf ("%04x-%02x-%02x", r_read_le16 (h), h[3], h[2]));
-	field (list, "patch_level", 4, 4, r_read_le32 (h + 4), r_strf ("family 0x%02x", p->family));
+	if (amd_zen_family (p->family)) {
+		field (list, "patch_level", 4, 4, rev, r_strf ("family 0x%02x, rev %u, stepping %u, model 0x%x%x",
+			p->family, rev & 0xff, rev >> 8 & 0xf, rev >> 20 & 0xf, rev >> 12 & 0xf));
+	} else {
+		field (list, "patch_level", 4, 4, rev, r_strf ("family 0x%02x%s", p->family, p->anomalous? " (anomalous)": ""));
+	}
 	field (list, "loader_id", 8, 2, r_read_le16 (h + 8), NULL);
-	if (p->family <= 0x12) {
-		field (list, "op_triad_count", 10, 1, h[10], NULL);
-		field (list, "init_flag", 11, 1, h[11], NULL);
-		field (list, "op_triad_checksum", 12, 4, r_read_le32 (h + 12), NULL);
-		field (list, "nb_dev_id", 16, 4, r_read_le32 (h + 16), NULL);
+	if (amd_triad_family (p->family)) {
+		field (list, "op_triad_count", 10, 1, h[10], "body length in triads");
+		field (list, "init_flag", 11, 1, h[11], "run the patch right after loading");
+		field (list, "op_triad_checksum", 12, 4, r_read_le32 (h + 12),
+			p->has_checksum? (p->checksum == r_read_le32 (h + 12)? "matches the triads": "does not match the triads"): NULL);
+		field (list, "nb_dev_id", 16, 4, r_read_le32 (h + 16), "northbridge device, 0 for any");
+		raw_field (list, p, "unknown0", 20, 4);
 	} else if (p->family >= 0x19) {
-		field (list, "patch_size_units", 10, 2, r_read_le16 (h + 10), "16-byte units");
-		field (list, "required_patch_level", 12, 4, r_read_le32 (h + 12), NULL);
+		field (list, "patch_size_units", 10, 2, r_read_le16 (h + 10), "16-byte units, 0 when not declared");
+		field (list, "required_patch_level", 12, 4, r_read_le32 (h + 12), "0 when not declared");
+		raw_field (list, p, "unknown0", 16, 8);
+	} else {
+		raw_field (list, p, "unknown0", 10, 14);
 	}
 	field (list, "processor_rev_id", 24, 2, r_read_le16 (h + 24), r_strf ("CPUID 0x%08x", p->cpuid));
-	if (p->layout->signature) {
-		ut32 off = AMD_HEADER + p->layout->signature;
-		field (list, "init_flag", off, 1, p->body[0], NULL);
-		field (list, "encrypted", off + 1, 1, p->encrypted, NULL);
-		if (p->family == 0x1a) {
-			field (list, "body_loader_id", off + 2, 2, r_read_le16 (p->body + 2), NULL);
-		}
-		field (list, "body_patch_level", off + 4, 4, r_read_le32 (p->body + 4), NULL);
-	} else if (p->family >= 0x14) {
+	raw_field (list, p, "unknown1", 26, 6);
+	if (p->family == 0x14 || p->family == 0x15) {
 		field (list, "encrypted", 24, 2, p->encrypted, "inverse of bit 11");
-		if (!p->encrypted) {
-			field (list, "body_patch_level", AMD_HEADER + 12, 4, r_read_le32 (h + 4), NULL);
+	}
+	if (p->has_body_header) {
+		const ut32 off = p->header_size;
+		field (list, "init_flag", off, 1, p->body[0], NULL);
+		field (list, "encrypted", off + 1, 1, p->body[1], NULL);
+		if (p->family == 0x1a) {
+			field (list, "body_loader_id", off + 2, 2, r_read_le16 (p->body + 2), "copy of the header loader id");
+		} else {
+			field (list, "unknown", off + 2, 2, r_read_le16 (p->body + 2), "zero across the corpus");
 		}
+		field (list, "body_patch_level", off + 4, 4, r_read_le32 (p->body + 4), "mirrors the header patch level");
+	} else if ((p->family == 0x14 || p->family == 0x15) && p->body_kind == AMD_BODY_FRAME) {
+		field (list, "body_patch_level", p->data + 12, 4, p->frame_level, p->frame_readable? "mirrors the header patch level": NULL);
 	}
 	return list;
 }
